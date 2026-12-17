@@ -160,6 +160,11 @@ fn test_yield_interest_split_on_milestone_approval() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
     let token_client = token::Client::new(&env, &token_contract);
 
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&platform_addr);
+
     // Deposit 1000 tokens
     token_admin_client.mint(&client_addr, &1000);
 
@@ -177,12 +182,12 @@ fn test_yield_interest_split_on_milestone_approval() {
 
     // Simulate interest earned from Blend (100 tokens of yield minted to contract)
     token_admin_client.mint(&contract_id, &100);
-    escrow_client.accrue_yield(&arbiter_addr, &p_id, &100);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
 
     // Submit and approve milestone
     let deliverable = String::from_str(&env, "ipfs://QmYieldMilestoneCID");
     escrow_client.submit_milestone(&p_id, &0, &deliverable);
-    escrow_client.approve_milestone(&p_id, &0, &Some(platform_addr.clone()));
+    escrow_client.approve_milestone(&p_id, &0, &None);
 
     // Freelancer receives exact milestone amount (1000 tokens) - 0% yield share
     assert_eq!(token_client.balance(&freelancer_addr), 1000);
@@ -212,6 +217,11 @@ fn test_yield_dispute_resolution_with_reserve() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
     let token_client = token::Client::new(&env, &token_contract);
 
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&platform_addr);
+
     token_admin_client.mint(&client_addr, &1000);
 
     let mut amounts = Vec::new(&env);
@@ -231,10 +241,10 @@ fn test_yield_dispute_resolution_with_reserve() {
 
     // Accrue yield (50 tokens yield)
     token_admin_client.mint(&contract_id, &50);
-    escrow_client.accrue_yield(&arbiter_addr, &p_id, &50);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &50);
 
     // Resolve dispute: 400 to client, 600 to freelancer
-    escrow_client.resolve_dispute(&p_id, &400, &600, &Some(platform_addr.clone()));
+    escrow_client.resolve_dispute(&p_id, &400, &600, &None);
 
     // Freelancer gets 600
     assert_eq!(token_client.balance(&freelancer_addr), 600);
@@ -1380,4 +1390,97 @@ fn test_dispute_timeout_before_14_days_fails() {
     // Must panic because 14 days have not elapsed
     escrow_client.resolve_dispute_timeout(&p_id, &true, &None);
 }
+
+#[test]
+#[should_panic(expected = "Caller not authorized oracle or admin")]
+fn test_arbiter_cannot_accrue_yield() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TrustPayEscrow);
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract(token_admin);
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr));
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+
+    // Project arbiter must NOT be authorized to accrue yield (#392)
+    escrow_client.accrue_yield(&arbiter_addr, &p_id, &100);
+}
+
+#[test]
+fn test_auto_release_routes_platform_yield_to_treasury_only() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, TrustPayEscrow);
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+    let attacker_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract(token_admin);
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&treasury_addr);
+    assert_eq!(escrow_client.get_treasury(), Some(treasury_addr.clone()));
+
+    token_admin_client.mint(&client_addr, &1000);
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+
+    token_admin_client.mint(&contract_id, &100);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
+
+    let deliverable = String::from_str(&env, "ipfs://QmAutoReleaseYield");
+    env.ledger().set_timestamp(1000);
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+
+    // Advance past 7-day timelock
+    env.ledger().set_timestamp(1000 + 7 * 86_400 + 1);
+    // Attacker passes Some(attacker_addr) as platform override — must be ignored (#393)
+    escrow_client.auto_release_milestone(&p_id, &0, &Some(attacker_addr.clone()));
+
+    assert_eq!(token_client.balance(&attacker_addr), 0);
+    assert_eq!(token_client.balance(&treasury_addr), 30);
+    assert_eq!(token_client.balance(&client_addr), 70);
+    assert_eq!(token_client.balance(&freelancer_addr), 1000);
+}
+
 

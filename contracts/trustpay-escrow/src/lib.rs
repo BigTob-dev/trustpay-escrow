@@ -66,6 +66,7 @@ pub enum DataKey {
     ProjectCount,
     Admin,
     Oracle,
+    Treasury,
     ApprovedArbiters,
     DisputeProposal(u64),
 }
@@ -79,6 +80,7 @@ impl TrustPayEscrow {
         assert!(!env.storage().persistent().has(&DataKey::Admin), "Already initialized");
         admin.require_auth();
         env.storage().persistent().set(&DataKey::Admin, &admin);
+        env.storage().persistent().set(&DataKey::Treasury, &admin);
         if let Some(o) = oracle {
             env.storage().persistent().set(&DataKey::Oracle, &o);
         }
@@ -102,6 +104,16 @@ impl TrustPayEscrow {
 
     pub fn get_oracle(env: Env) -> Option<Address> {
         env.storage().persistent().get(&DataKey::Oracle)
+    }
+
+    pub fn set_treasury(env: Env, treasury: Address) {
+        let admin: Address = env.storage().persistent().get(&DataKey::Admin).expect("Admin not set");
+        admin.require_auth();
+        env.storage().persistent().set(&DataKey::Treasury, &treasury);
+    }
+
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Treasury)
     }
 
     pub fn set_approved_arbiters(env: Env, arbiters: Vec<Address>) {
@@ -344,11 +356,13 @@ impl TrustPayEscrow {
 
         let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
 
-        let is_oracle = oracle_opt.map_or(false, |o| o == caller);
-        let is_admin = admin_opt.map_or(false, |a| a == caller);
-        let is_arbiter = project.arbiter == caller || project.arbiters.iter().any(|a| a == caller);
+        let is_oracle = oracle_opt.as_ref().map_or(false, |o| o == &caller);
+        let is_admin = admin_opt.as_ref().map_or(false, |a| a == &caller);
 
-        assert!(is_oracle || is_admin || is_arbiter, "Caller not authorized oracle or admin");
+        assert!(
+            is_oracle || (oracle_opt.is_none() && is_admin),
+            "Caller not authorized oracle or admin"
+        );
         assert!(project.yield_enabled, "Yield not enabled for project");
         assert!(project.state == ProjectState::Active || project.state == ProjectState::Disputed, "Project not active or disputed");
 
@@ -436,7 +450,7 @@ impl TrustPayEscrow {
         );
     }
 
-    pub fn approve_milestone(env: Env, project_id: u64, milestone_index: u32, platform: Option<Address>) {
+    pub fn approve_milestone(env: Env, project_id: u64, milestone_index: u32, _platform: Option<Address>) {
         let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
         
         project.client.require_auth();
@@ -477,7 +491,7 @@ impl TrustPayEscrow {
                     token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
                 }
                 if platform_yield > 0 {
-                    let platform_recipient = platform.unwrap_or_else(|| project.arbiter.clone());
+                    let platform_recipient = treasury_recipient(&env);
                     token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
                 }
                 project.accrued_yield = 0;
@@ -498,7 +512,7 @@ impl TrustPayEscrow {
         env: Env,
         project_id: u64,
         milestone_index: u32,
-        platform: Option<Address>,
+        _platform: Option<Address>,
     ) {
         let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
         assert!(project.state == ProjectState::Active, "Project is not active");
@@ -544,7 +558,7 @@ impl TrustPayEscrow {
                     token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
                 }
                 if platform_yield > 0 {
-                    let platform_recipient = platform.unwrap_or_else(|| project.arbiter.clone());
+                    let platform_recipient = treasury_recipient(&env);
                     token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
                 }
                 project.accrued_yield = 0;
@@ -759,12 +773,20 @@ fn check_authorized_arbiter(env: &Env, project: &Project, arbiter: &Address) -> 
     false
 }
 
+fn treasury_recipient(env: &Env) -> Address {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Treasury)
+        .or_else(|| env.storage().persistent().get(&DataKey::Admin))
+        .expect("Treasury not configured")
+}
+
 fn execute_dispute_settlement(
     env: &Env,
     project_id: u64,
     client_amount: i128,
     freelancer_amount: i128,
-    platform: Option<Address>,
+    _platform: Option<Address>,
 ) {
     let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
     assert!(project.state == ProjectState::Disputed, "Project is not disputed");
@@ -796,7 +818,7 @@ fn execute_dispute_settlement(
             token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
         }
         if platform_yield > 0 {
-            let platform_recipient = platform.unwrap_or_else(|| project.arbiter.clone());
+            let platform_recipient = treasury_recipient(env);
             token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
         }
         project.accrued_yield = 0;

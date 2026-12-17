@@ -18,16 +18,19 @@ import notificationsRouter from './modules/notifications/notification.routes.js'
 import messageRouter from './modules/messages/message.router.js';
 import disputesRouter from './modules/disputes/dispute.routes.js';
 import { redisCache } from './config/redis.js';
-import { prisma } from './config/prisma.js';
 import { env } from './config/env.js';
-import { defaultIndexer } from './services/indexer.service.js';
-import { realtimeService } from './services/realtime.service.js';
 
 export const app = express();
 app.set('trust proxy', 1);
 
-const corsOptions = {
-  origin: ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'],
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || env.corsOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(null, false);
+    }
+  },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
   credentials: true,
@@ -55,8 +58,8 @@ const authLimiter = rateLimit({
 });
 
 app.use(limiter);
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: env.maxJsonBodySize }));
+app.use(express.urlencoded({ limit: env.maxJsonBodySize, extended: true }));
 
 // Feature Domain Module Routes
 app.use('/api/analytics', analyticsRouter);
@@ -143,6 +146,13 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     statusCode,
     stack: err.stack,
   });
+
+  if (err.type === 'entity.too.large' || statusCode === 413) {
+    return res.status(413).json({
+      error: 'Payload too large',
+      ...(requestId ? { requestId } : {}),
+    });
+  }
 
   if (statusCode < 500) {
     return res.status(statusCode).json({

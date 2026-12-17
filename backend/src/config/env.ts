@@ -5,6 +5,26 @@ import { StrKey } from '@stellar/stellar-sdk';
 dotenv.config();
 
 export const DEFAULT_DEV_JWT_SECRET = 'trustpay_escrow_jwt_secret_dev_key_stellar_sep10';
+export const DEFAULT_LOCALHOST_CORS_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:3001',
+  'http://127.0.0.1:3001',
+];
+
+export function parseCorsOrigins(raw?: string): string[] {
+  if (raw === undefined || raw.trim() === '') {
+    return [...DEFAULT_LOCALHOST_CORS_ORIGINS];
+  }
+  const origins = raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  if (origins.includes('*')) {
+    throw new Error('CORS_ORIGINS cannot contain wildcard "*" when credentials: true');
+  }
+  return origins;
+}
 
 interface Config {
   port: number;
@@ -24,6 +44,9 @@ interface Config {
   escrowContractId: string;
   indexerPollIntervalMs: number;
   indexerEnabled: boolean;
+  corsOrigins: string[];
+  corsCookieSameSite: 'lax' | 'strict' | 'none';
+  maxJsonBodySize: string;
 }
 
 export const env: Config = {
@@ -44,6 +67,10 @@ export const env: Config = {
   escrowContractId: process.env.ESCROW_CONTRACT_ID || 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
   indexerPollIntervalMs: parseInt(process.env.INDEXER_POLL_INTERVAL_MS || '5000', 10),
   indexerEnabled: process.env.INDEXER_ENABLED !== 'false',
+  corsOrigins: parseCorsOrigins(process.env.CORS_ORIGINS),
+  corsCookieSameSite:
+    (process.env.CORS_COOKIE_SAMESITE as 'lax' | 'strict' | 'none' | undefined) || 'lax',
+  maxJsonBodySize: process.env.MAX_JSON_BODY_SIZE || '1mb',
 };
 
 export function validateEnv(source: NodeJS.ProcessEnv = process.env): void {
