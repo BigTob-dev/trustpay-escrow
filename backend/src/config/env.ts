@@ -27,6 +27,7 @@ interface Config {
   blendRpcTimeoutMs: number;
   indexerPollIntervalMs: number;
   indexerEnabled: boolean;
+  telegramBotToken: string;
 }
 
 export const env: Config = {
@@ -50,6 +51,7 @@ export const env: Config = {
   blendRpcTimeoutMs: parseInt(process.env.BLEND_RPC_TIMEOUT_MS || '5000', 10),
   indexerPollIntervalMs: parseInt(process.env.INDEXER_POLL_INTERVAL_MS || '5000', 10),
   indexerEnabled: process.env.INDEXER_ENABLED !== 'false',
+  telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
 };
 
 export function validateEnv(source: NodeJS.ProcessEnv = process.env): void {

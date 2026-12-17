@@ -4,10 +4,13 @@ import { env } from '../../config/env.js';
 import { redisCache } from '../../config/redis.js';
 import { logger } from '../../shared/utils/logger.js';
 import {
+  milestoneArraySchema,
   normalizeStellarAddress,
   projectSchema,
   ProjectStatus,
   updateProjectSchema,
+  validateMilestoneBudgetSum,
+  validateMilestoneDependencies,
 } from '../../shared/utils/validators.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import {
@@ -18,99 +21,6 @@ import {
   ProjectRole,
   sameAddress,
 } from '../../shared/utils/projectAccess.js';
-import { verifyOnChainProjectBinding } from '../../services/sorobanVerifier.service.js';
-
-const IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60;
-const projectIdempotencyMemory = new Map<string, { projectId: string; expiresAt: number }>();
-
-export function clearProjectIdempotencyStore(): void {
-  projectIdempotencyMemory.clear();
-}
-
-async function getIdempotentProjectId(scopedKey: string): Promise<string | null> {
-  if (redisCache.isReady()) {
-    const cached = await redisCache.get(`idempotency:project:${scopedKey}`);
-    if (cached) return cached;
-  }
-  const entry = projectIdempotencyMemory.get(scopedKey);
-  if (entry && entry.expiresAt > Date.now()) {
-    return entry.projectId;
-  }
-  if (entry) projectIdempotencyMemory.delete(scopedKey);
-  return null;
-}
-
-async function saveIdempotentProjectId(scopedKey: string, projectId: string): Promise<void> {
-  projectIdempotencyMemory.set(scopedKey, {
-    projectId,
-    expiresAt: Date.now() + IDEMPOTENCY_TTL_SECONDS * 1000,
-  });
-  if (redisCache.isReady()) {
-    await redisCache.set(`idempotency:project:${scopedKey}`, projectId, IDEMPOTENCY_TTL_SECONDS);
-  }
-}
-
-async function findExistingProjectByOnchainBinding(
-  contractId: string | null | undefined,
-  projectIdOnchain: number | string | bigint,
-  excludeProjectId?: string
-): Promise<any | null> {
-  const { data: candidates, error } = await supabase
-    .from('projects')
-    .select('*')
-    .eq('project_id_onchain', projectIdOnchain);
-
-  if (error || !Array.isArray(candidates) || candidates.length === 0) {
-    return null;
-  }
-
-  const targetOnchain = String(projectIdOnchain);
-  const effectiveContract = contractId || env.escrowContractId;
-
-  return (
-    candidates.find((row: any) => {
-      if (excludeProjectId && row.id === excludeProjectId) return false;
-      if (String(row.project_id_onchain) !== targetOnchain) return false;
-      const rowContract = row.contract_id || env.escrowContractId;
-      return rowContract === effectiveContract;
-    }) || null
-  );
-}
-
-async function loadEnrichedProjectResponse(project: any, clientAddress: string, freelancerAddress?: string | null) {
-  const { data: createdMilestones } = await supabase
-    .from('milestones')
-    .select('*')
-    .eq('project_id', project.id);
-
-  const { data: createdFiles } = await supabase
-    .from('project_files')
-    .select('*')
-    .eq('project_id', project.id);
-
-  return {
-    ...project,
-    client_address: clientAddress,
-    freelancer_address: freelancerAddress ?? null,
-    milestones: createdMilestones || [],
-    files: createdFiles || [],
-    attachments: (createdFiles || []).map((f: any) => f.file_url || f.file_name),
-  };
-}
-
-/**
- * Compensating rollback for multi-table project creation when a child insert fails (#359).
- * Removes any child rows and the parent project so no orphaned records remain.
- */
-async function rollbackCreatedProject(projectId: string): Promise<void> {
-  try {
-    await supabase.from('project_files').delete().eq('project_id', projectId);
-    await supabase.from('milestones').delete().eq('project_id', projectId);
-    await supabase.from('projects').delete().eq('id', projectId);
-  } catch (rollbackErr: any) {
-    logger.error(`Failed to roll back partially created project ${projectId}:`, rollbackErr);
-  }
-}
 
 const getUserByAddress = async (address?: string) => {
   if (!address) return null;
@@ -349,6 +259,34 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     }
     const clientAddress = sessionAddress;
 
+    // Validate supplied milestones before creating the project (#366):
+    // 1. Schema validation, 2. Exact stroop sum === project.budget, 3. Acyclic in-range depends_on DAG.
+    let validatedMilestones: Array<Record<string, any>> | null = null;
+    if (Array.isArray(req.body.milestones) && req.body.milestones.length > 0) {
+      const msValidation = milestoneArraySchema.safeParse(req.body.milestones);
+      if (!msValidation.success) {
+        const errorMessages = msValidation.error.issues
+          .map((i) => `${i.path.join('.') || 'milestone'}: ${i.message}`)
+          .join(' | ');
+        return res.status(400).json({
+          error: `Validation failed: ${errorMessages}`,
+          details: msValidation.error.issues,
+        });
+      }
+
+      const sumCheck = validateMilestoneBudgetSum(budget, msValidation.data);
+      if (!sumCheck.valid) {
+        return res.status(400).json({ error: sumCheck.error });
+      }
+
+      const dagCheck = validateMilestoneDependencies(msValidation.data);
+      if (!dagCheck.valid) {
+        return res.status(400).json({ error: dagCheck.error });
+      }
+
+      validatedMilestones = msValidation.data;
+    }
+
     // Resolve users atomically. There is deliberately no fallback: if a row
     // cannot be resolved the request fails instead of assigning the project
     // to an unrelated user (#342).
@@ -451,9 +389,8 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       return sendServerError(res, 'Failed to create project', error, error);
     }
 
-    const milestones = req.body.milestones;
-    if (Array.isArray(milestones) && milestones.length > 0) {
-      const milestonesToInsert = milestones.map((m: any, idx: number) => ({
+    if (validatedMilestones && validatedMilestones.length > 0 && newProject) {
+      const milestonesToInsert = validatedMilestones.map((m: any, idx: number) => ({
         project_id: newProject.id,
         milestone_index: m.milestone_index ?? idx,
         title: m.title,
@@ -478,20 +415,22 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       }
     }
 
-    const attachments = req.body.attachments;
-    if (Array.isArray(attachments) && attachments.length > 0) {
+    const attachments = validationResult.data.attachments;
+    if (Array.isArray(attachments) && attachments.length > 0 && newProject) {
       const filesToInsert = attachments.map((fileItem: any) => {
         const isObj = typeof fileItem === 'object' && fileItem !== null;
-        const fileName = isObj ? fileItem.name || fileItem.file_name : String(fileItem);
+        const fileName = isObj ? fileItem.name || fileItem.file_name || fileItem.url || fileItem.file_url : String(fileItem);
         const fileUrl = isObj ? fileItem.url || fileItem.file_url : String(fileItem);
-        const fileType = isObj ? fileItem.type || fileItem.file_type : (fileName.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i) ? 'image' : 'file');
-        const fileSize = isObj && fileItem.size ? Number(fileItem.size) : null;
+        const fileType = isObj ? fileItem.type || fileItem.file_type : (fileName.match(/\.(jpg|jpeg|png|gif|webp)$/i) ? 'image' : 'file');
+        const fileSize = isObj && (fileItem.size ?? fileItem.file_size) ? Number(fileItem.size ?? fileItem.file_size) : null;
+        const sha256 = isObj && fileItem.sha256 ? String(fileItem.sha256).toLowerCase() : null;
         return {
           project_id: newProject.id,
           file_name: fileName,
           file_url: fileUrl,
           file_type: fileType,
           file_size: fileSize,
+          ...(sha256 ? { sha256 } : {}),
           uploaded_by: userId
         };
       });
